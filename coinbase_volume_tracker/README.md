@@ -50,6 +50,21 @@ python3 tracker.py history BTC-USD
 
 # Export snapshot aggregates to CSV (for plotting / correlating with COIN)
 python3 tracker.py export data/volume_history.csv
+
+# Render a self-contained HTML dashboard (open in any browser)
+python3 tracker.py html dashboard.html
+```
+
+### HTML dashboard
+
+`html` renders a standalone, dependency-free dashboard from the latest snapshot:
+KPI band (24h/30d USD volume with deltas, BTC dominance, active markets), a
+top-markets bar chart, and a leaderboard table with per-market 24h change. Open
+the file directly in a browser — no server needed.
+
+```bash
+python3 tracker.py html dashboard.html        # full standalone HTML document
+python3 tracker.py html out.html --body-only  # body fragment, for embedding
 ```
 
 ### Example

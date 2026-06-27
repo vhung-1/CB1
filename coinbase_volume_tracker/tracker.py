@@ -418,6 +418,321 @@ def cmd_history(args):
     conn.close()
 
 
+def _gather_dashboard_data(conn):
+    """Collect everything the dashboard needs from the two most recent snapshots."""
+    snaps = conn.execute(
+        "SELECT * FROM snapshots ORDER BY id DESC LIMIT 2"
+    ).fetchall()
+    if not snaps:
+        return None
+    latest = snaps[0]
+    prev = snaps[1] if len(snaps) > 1 else None
+
+    rows = conn.execute(
+        """SELECT product_id, base_currency, quote_currency,
+                  usd_volume_24hour, usd_volume_30day
+           FROM product_volumes
+           WHERE snapshot_id=? AND usd_volume_24hour IS NOT NULL
+           ORDER BY usd_volume_24hour DESC""",
+        (latest["id"],),
+    ).fetchall()
+    products = [dict(r) for r in rows]
+
+    prev_map = {}
+    if prev:
+        prev_map = {
+            r["product_id"]: r["usd_volume_24hour"]
+            for r in conn.execute(
+                "SELECT product_id, usd_volume_24hour FROM product_volumes WHERE snapshot_id=?",
+                (prev["id"],),
+            )
+            if r["usd_volume_24hour"]
+        }
+    for p in products:
+        old = prev_map.get(p["product_id"])
+        p["pct_24h"] = ((p["usd_volume_24hour"] - old) / old * 100) if old else None
+
+    total = latest["total_usd_24h"] or 0.0
+    btc = next((p["usd_volume_24hour"] for p in products if p["product_id"] == "BTC-USD"), 0.0)
+    top10 = sum(p["usd_volume_24hour"] for p in products[:10])
+    return {
+        "latest": dict(latest),
+        "prev": dict(prev) if prev else None,
+        "products": products,
+        "btc_dominance": (btc / total * 100) if total else 0.0,
+        "top10_share": (top10 / total * 100) if total else 0.0,
+    }
+
+
+def _render_dashboard_body(data):
+    """Return the inner HTML (a <style> block + markup) for the dashboard.
+
+    Kept separate from the standalone wrapper so the same markup can be served
+    as a full document or embedded as a body fragment.
+    """
+    latest = data["latest"]
+    prev = data["prev"]
+    products = data["products"]
+
+    def delta_html(new, old, suffix=""):
+        if not old:
+            return '<span class="delta flat">—</span>'
+        pct = (new - old) / old * 100
+        cls = "up" if pct > 0.0001 else ("down" if pct < -0.0001 else "flat")
+        arrow = "▲" if pct > 0.0001 else ("▼" if pct < -0.0001 else "■")
+        return f'<span class="delta {cls}">{arrow} {abs(pct):.2f}%{suffix}</span>'
+
+    # KPI cards
+    kpis = [
+        ("24h trading volume", _human(latest["total_usd_24h"]),
+         delta_html(latest["total_usd_24h"], prev["total_usd_24h"]) if prev else
+         '<span class="delta flat">vs prev: n/a</span>',
+         "estimated USD notional, spot"),
+        ("30d trading volume", _human(latest["total_usd_30d"]),
+         delta_html(latest["total_usd_30d"], prev["total_usd_30d"]) if prev else
+         '<span class="delta flat">vs prev: n/a</span>',
+         "estimated USD notional, spot"),
+        ("BTC-USD dominance", f"{data['btc_dominance']:.1f}%",
+         f'<span class="delta flat">top 10 = {data["top10_share"]:.0f}% of volume</span>',
+         "share of 24h USD volume"),
+        ("Active markets", f"{latest['num_active']:,}",
+         f'<span class="delta flat">{latest["num_priced"]:,} priced / {latest["num_products"]:,} total</span>',
+         "products with 24h volume"),
+    ]
+    kpi_html = "\n".join(
+        f'''<div class="kpi">
+              <div class="kpi-label">{label}</div>
+              <div class="kpi-value">{value}</div>
+              <div class="kpi-sub">{delta}</div>
+              <div class="kpi-note">{note}</div>
+            </div>''' for label, value, delta, note in kpis
+    )
+
+    # Bar chart: top 15 by 24h USD volume
+    top_bars = products[:15]
+    bmax = top_bars[0]["usd_volume_24hour"] if top_bars else 1.0
+    bar_rows = []
+    for p in top_bars:
+        w = max(p["usd_volume_24hour"] / bmax * 100, 0.4)
+        bar_rows.append(
+            f'''<div class="bar-row">
+                  <div class="bar-label">{p["product_id"]}</div>
+                  <div class="bar-track"><div class="bar-fill" style="width:{w:.2f}%"></div></div>
+                  <div class="bar-value">{_human(p["usd_volume_24hour"])}</div>
+                </div>'''
+        )
+    bars_html = "\n".join(bar_rows)
+
+    # Table: top 25
+    trows = []
+    for i, p in enumerate(products[:25], 1):
+        share = (p["usd_volume_24hour"] / (latest["total_usd_24h"] or 1) * 100)
+        d = ""
+        if p.get("pct_24h") is not None:
+            pct = p["pct_24h"]
+            cls = "up" if pct > 0.0001 else ("down" if pct < -0.0001 else "flat")
+            sign = "+" if pct >= 0 else ""
+            d = f'<span class="delta {cls}">{sign}{pct:.2f}%</span>'
+        else:
+            d = '<span class="delta flat">—</span>'
+        trows.append(
+            f'''<tr>
+                  <td class="rank">{i}</td>
+                  <td class="sym">{p["product_id"]}</td>
+                  <td class="num">{_human(p["usd_volume_24hour"])}</td>
+                  <td class="num">{_human(p["usd_volume_30day"])}</td>
+                  <td class="num">{share:.2f}%</td>
+                  <td class="num">{d}</td>
+                </tr>'''
+        )
+    table_html = "\n".join(trows)
+
+    ts = latest["ts"].replace("T", " ").replace("+00:00", " UTC")
+    compare_note = (
+        f'Δ compared with snapshot {prev["ts"].replace("T", " ").replace("+00:00", " UTC")}'
+        if prev else "First snapshot — deltas appear once a second snapshot exists."
+    )
+
+    return f'''<style>
+  .cbvt {{
+    --bg:#0A0E17; --surface:#121A28; --surface-2:#0E1521; --border:#1E2A3D;
+    --text:#D4DCEA; --muted:#7C8AA0; --accent:#2F6BFF; --accent-soft:#1b3a78;
+    --up:#16C784; --down:#F6465D;
+    --mono:ui-monospace,"SF Mono","JetBrains Mono",Menlo,Consolas,monospace;
+    --sans:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+    background:var(--bg); color:var(--text); font-family:var(--sans);
+    min-height:100vh; line-height:1.5;
+    -webkit-font-smoothing:antialiased;
+  }}
+  .cbvt * {{ box-sizing:border-box; }}
+  .cbvt .wrap {{ max-width:1080px; margin:0 auto; padding:48px 28px 72px; }}
+
+  .cbvt .eyebrow {{
+    font-family:var(--mono); font-size:11px; letter-spacing:.18em;
+    text-transform:uppercase; color:var(--accent); font-weight:600;
+  }}
+  .cbvt h1 {{
+    font-size:clamp(26px,4vw,38px); font-weight:700; letter-spacing:-.02em;
+    margin:10px 0 6px; text-wrap:balance;
+  }}
+  .cbvt .lede {{ color:var(--muted); max-width:64ch; font-size:15px; }}
+  .cbvt .stamp {{
+    display:inline-flex; align-items:center; gap:8px; margin-top:18px;
+    font-family:var(--mono); font-size:12px; color:var(--muted);
+    background:var(--surface); border:1px solid var(--border);
+    padding:6px 12px; border-radius:999px;
+  }}
+  .cbvt .dot {{ width:7px; height:7px; border-radius:50%; background:var(--up);
+    box-shadow:0 0 0 3px rgba(22,199,132,.15); }}
+
+  .cbvt .kpis {{
+    display:grid; grid-template-columns:repeat(4,1fr); gap:14px; margin:36px 0 14px;
+  }}
+  .cbvt .kpi {{
+    background:linear-gradient(180deg,var(--surface),var(--surface-2));
+    border:1px solid var(--border); border-radius:12px; padding:18px 18px 16px;
+    display:flex; flex-direction:column; gap:6px;
+  }}
+  .cbvt .kpi-label {{ font-size:11px; letter-spacing:.06em; text-transform:uppercase;
+    color:var(--muted); }}
+  .cbvt .kpi-value {{ font-family:var(--mono); font-size:26px; font-weight:600;
+    letter-spacing:-.01em; font-variant-numeric:tabular-nums; }}
+  .cbvt .kpi-sub {{ font-family:var(--mono); font-size:12.5px; }}
+  .cbvt .kpi-note {{ font-size:11px; color:var(--muted); margin-top:2px; }}
+
+  .cbvt .delta {{ font-variant-numeric:tabular-nums; }}
+  .cbvt .delta.up {{ color:var(--up); }}
+  .cbvt .delta.down {{ color:var(--down); }}
+  .cbvt .delta.flat {{ color:var(--muted); }}
+
+  .cbvt .panel {{
+    background:var(--surface); border:1px solid var(--border);
+    border-radius:14px; padding:24px 24px 26px; margin-top:22px;
+  }}
+  .cbvt .panel-head {{ display:flex; align-items:baseline; justify-content:space-between;
+    gap:16px; margin-bottom:20px; flex-wrap:wrap; }}
+  .cbvt .panel-head h2 {{ font-size:16px; font-weight:600; letter-spacing:-.01em; margin:0; }}
+  .cbvt .panel-head .meta {{ font-family:var(--mono); font-size:11.5px; color:var(--muted); }}
+
+  .cbvt .bar-row {{ display:grid; grid-template-columns:96px 1fr 92px; align-items:center;
+    gap:14px; padding:5px 0; }}
+  .cbvt .bar-label {{ font-family:var(--mono); font-size:12.5px; color:var(--text); }}
+  .cbvt .bar-track {{ background:var(--surface-2); border-radius:5px; height:18px;
+    overflow:hidden; border:1px solid rgba(255,255,255,.03); }}
+  .cbvt .bar-fill {{ height:100%;
+    background:linear-gradient(90deg,var(--accent-soft),var(--accent));
+    border-radius:5px 0 0 5px; min-width:3px; }}
+  .cbvt .bar-value {{ font-family:var(--mono); font-size:12.5px; text-align:right;
+    color:var(--muted); font-variant-numeric:tabular-nums; }}
+
+  .cbvt .table-scroll {{ overflow-x:auto; margin:0 -4px; }}
+  .cbvt table {{ width:100%; border-collapse:collapse; min-width:520px; }}
+  .cbvt thead th {{ font-size:10.5px; letter-spacing:.08em; text-transform:uppercase;
+    color:var(--muted); text-align:right; padding:0 0 12px; font-weight:600;
+    border-bottom:1px solid var(--border); }}
+  .cbvt thead th:nth-child(1),.cbvt thead th:nth-child(2) {{ text-align:left; }}
+  .cbvt tbody td {{ padding:9px 0; border-bottom:1px solid rgba(30,42,61,.5);
+    font-family:var(--mono); font-size:12.5px; text-align:right;
+    font-variant-numeric:tabular-nums; }}
+  .cbvt tbody tr:hover {{ background:rgba(47,107,255,.05); }}
+  .cbvt td.rank {{ color:var(--muted); text-align:left; width:34px; }}
+  .cbvt td.sym {{ text-align:left; color:var(--text); font-weight:600; }}
+  .cbvt td.num {{ color:var(--text); }}
+
+  .cbvt .foot {{ margin-top:30px; color:var(--muted); font-size:12.5px; max-width:74ch;
+    line-height:1.65; }}
+  .cbvt .foot strong {{ color:var(--text); font-weight:600; }}
+  .cbvt a {{ color:var(--accent); text-decoration:none; }}
+  .cbvt a:hover {{ text-decoration:underline; }}
+
+  @media (max-width:720px) {{
+    .cbvt .kpis {{ grid-template-columns:repeat(2,1fr); }}
+    .cbvt .bar-row {{ grid-template-columns:72px 1fr 76px; gap:10px; }}
+  }}
+</style>
+<div class="cbvt">
+  <div class="wrap">
+    <header>
+      <div class="eyebrow">Coinbase Exchange · COIN trading signal</div>
+      <h1>Coinbase Trading Volume</h1>
+      <p class="lede">Estimated USD-notional spot volume across all Coinbase markets — a
+        proxy for the transaction revenue that drives <strong>COIN</strong>. Volumes are
+        converted from each market's base currency to dollars at current prices.</p>
+      <div class="stamp"><span class="dot"></span> Snapshot {ts}</div>
+    </header>
+
+    <section class="kpis">
+      {kpi_html}
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>Top markets by 24h volume</h2>
+        <span class="meta">est. USD notional</span>
+      </div>
+      {bars_html}
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>Market leaderboard</h2>
+        <span class="meta">{compare_note}</span>
+      </div>
+      <div class="table-scroll">
+        <table>
+          <thead>
+            <tr>
+              <th>#</th><th>Market</th><th>24h USD vol</th>
+              <th>30d USD vol</th><th>Share</th><th>Δ 24h</th>
+            </tr>
+          </thead>
+          <tbody>
+            {table_html}
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <p class="foot">
+      <strong>Method.</strong> Source: Coinbase Exchange public
+      <a href="https://api.exchange.coinbase.com/products/volume-summary">volume-summary</a>
+      endpoint. Each market's volume is reported in its base currency and converted to USD
+      using the live <span style="font-family:var(--mono)">{{BASE}}-USD</span> price, then
+      summed. Figures are an <strong>estimate</strong> for trend and relative comparison —
+      they cover {latest['num_priced']:,} of {latest['num_products']:,} markets (those with a
+      USD pair) and use point-in-time prices. Δ is change versus the previous stored snapshot.
+    </p>
+  </div>
+</div>'''
+
+
+def _render_dashboard_standalone(data):
+    body = _render_dashboard_body(data)
+    return (
+        '<!doctype html>\n<html lang="en">\n<head>\n'
+        '<meta charset="utf-8">\n'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
+        '<title>Coinbase Trading Volume</title>\n'
+        '<style>*{margin:0;padding:0}body{margin:0}</style>\n'
+        '</head>\n<body>\n' + body + '\n</body>\n</html>\n'
+    )
+
+
+def cmd_html(args):
+    conn = _connect()
+    _init_db(conn)
+    data = _gather_dashboard_data(conn)
+    conn.close()
+    if not data:
+        print("No snapshots yet. Run: python tracker.py snapshot")
+        return
+    html = (_render_dashboard_body(data) if args.body_only
+            else _render_dashboard_standalone(data))
+    with open(args.outfile, "w") as fh:
+        fh.write(html)
+    print(f"Wrote dashboard to {args.outfile}  (snapshot @ {data['latest']['ts']})")
+
+
 def cmd_export(args):
     conn = _connect()
     _init_db(conn)
@@ -472,6 +787,13 @@ def build_parser():
     h = sub.add_parser("history", help="time series for one product")
     h.add_argument("product", help="product id, e.g. BTC-USD")
     h.set_defaults(func=cmd_history)
+
+    w = sub.add_parser("html", help="render a self-contained HTML dashboard")
+    w.add_argument("outfile", nargs="?", default="dashboard.html",
+                   help="output HTML path (default dashboard.html)")
+    w.add_argument("--body-only", action="store_true",
+                   help="emit only the body fragment (no <html>/<head>), for embedding")
+    w.set_defaults(func=cmd_html)
 
     e = sub.add_parser("export", help="export snapshot aggregates to CSV")
     e.add_argument("outfile", help="output CSV path")
