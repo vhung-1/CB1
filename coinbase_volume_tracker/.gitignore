@@ -1,0 +1,10 @@
+# Generated data — snapshots, SQLite DB, raw API dumps, exports
+data/volume.db
+data/raw/*.json
+data/*.csv
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
